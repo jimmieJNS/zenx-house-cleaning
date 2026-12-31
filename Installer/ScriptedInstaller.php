@@ -1,56 +1,53 @@
 <?php
-if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
-/**
- * zenX House Cleaning installer.
- * Split out of zenX Admin v1.0.54: the Tools page registration,
- * ZENX_RETENTION_* settings and audit/archive tables are the same
- * ones zenX Admin created, so installing this plugin over a store
- * that had House Cleaning in zenX Admin preserves every setting
- * and record. seedConfig() only inserts missing rows.
- * @license GNU General Public License v2.0
- */
 class ScriptedInstaller extends ScriptedInstallBase
 {
-    private function zenxRegisterPage(): void
-    {
-        global $db;
-        zen_deregister_admin_pages(['toolsZenxHouseCleaning']);
-        zen_register_admin_page('toolsZenxHouseCleaning', 'BOX_TOOLS_ZENX_HOUSE_CLEANING',
-            'FILENAME_ZENX_HOUSE_CLEANING', '', 'tools', 'Y', 26);
-        $db->Execute("INSERT IGNORE INTO " . TABLE_ADMIN_PAGES_TO_PROFILES . " (profile_id, page_key)
-            SELECT profile_id, 'toolsZenxHouseCleaning' FROM " . TABLE_ADMIN_PROFILES . "
-            WHERE profile_id = 1 OR profile_name = 'Superuser'");
-        require_once dirname(__DIR__) . '/admin/includes/classes/ZenxHouseCleaning.php';
-        ZenxHouseCleaning::ensureSchema();
-        ZenxHouseCleaning::seedConfig();
-    }
-
     protected function executeInstall()
     {
-        $this->zenxRegisterPage();
+        $this->setup();
         parent::executeInstall();
     }
 
     protected function executeUpgrade($oldVersion = null)
     {
-        $this->zenxRegisterPage();
+        $this->setup();
         parent::executeUpgrade($oldVersion);
+    }
+
+    private function setup(): void
+    {
+        global $db;
+        require_once dirname(__DIR__) . '/admin/includes/classes/ZenxHouseCleaning.php';
+        ZenxHouseCleaning::ensureSchema();
+        foreach (ZenxHouseCleaning::SETTINGS as $key => $def) {
+            if ($db->Execute("SELECT configuration_id FROM " . TABLE_CONFIGURATION . " WHERE configuration_key = '" . $key . "'")->EOF) {
+                ZenxHouseCleaning::saveSetting($key, $def[1]);
+            }
+        }
+        // Superuser only: this page removes data. Grant others in Admin Profiles.
+        zen_deregister_admin_pages(['toolsZenxHouseCleaner']);
+        zen_register_admin_page('toolsZenxHouseCleaner', 'BOX_TOOLS_ZENX_HOUSE_CLEANER', 'FILENAME_ZENX_HOUSE_CLEANER', '', 'tools', 'Y', 26);
+        $db->Execute("INSERT IGNORE INTO " . TABLE_ADMIN_PAGES_TO_PROFILES . " (profile_id, page_key) SELECT profile_id, 'toolsZenxHouseCleaner' FROM " . TABLE_ADMIN_PROFILES . " WHERE profile_id = 1");
     }
 
     protected function executeUninstall()
     {
         global $db;
-        $db->Execute("DELETE FROM " . TABLE_ADMIN_PAGES_TO_PROFILES . "
-            WHERE page_key = 'toolsZenxHouseCleaning'");
-        zen_deregister_admin_pages(['toolsZenxHouseCleaning']);
         require_once dirname(__DIR__) . '/admin/includes/classes/ZenxHouseCleaning.php';
-        ZenxHouseCleaning::removeConfig();
-        $db->Execute("DROP TABLE IF EXISTS " . ZenxHouseCleaning::auditTable());
-        $db->Execute("DROP TABLE IF EXISTS " . ZenxHouseCleaning::archivedTable());
-        $db->Execute("DROP TABLE IF EXISTS " . ZenxHouseCleaning::excludedTable());
-        $db->Execute("DROP TABLE IF EXISTS " . ZenxHouseCleaning::reviewedTable());
+        $db->Execute("DELETE FROM " . TABLE_ADMIN_PAGES_TO_PROFILES . " WHERE page_key = 'toolsZenxHouseCleaner'");
+        zen_deregister_admin_pages(['toolsZenxHouseCleaner']);
+        $db->Execute("DELETE FROM " . TABLE_CONFIGURATION . " WHERE configuration_key LIKE 'ZENX\\_HC\\_%'");
+        // Held items are deliberately left behind: uninstalling must not
+        // destroy the only copy of something that was removed.
+        $held = ZenxHouseCleaning::tableExists(DB_PREFIX . 'zenx_hc_holding')
+            && !$db->Execute("SELECT hold_id FROM " . DB_PREFIX . "zenx_hc_holding LIMIT 1")->EOF;
+        foreach (['zenx_hc_keep', 'zenx_hc_log', 'zenx_hc_rules'] as $t) {
+            $db->Execute("DROP TABLE IF EXISTS " . DB_PREFIX . $t);
+        }
+        if (!$held) {
+            $db->Execute("DROP TABLE IF EXISTS " . DB_PREFIX . "zenx_hc_holding");
+        }
         parent::executeUninstall();
     }
 }

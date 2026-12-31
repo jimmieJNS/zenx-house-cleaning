@@ -1,110 +1,42 @@
 <?php
 /**
- * zenX House Cleaning CLI runner (data retention).
+ * zenX House Cleaning scheduled job.
  *
- *   php zenx_house_cleaning_cron.php           # dry run: counts only, changes nothing
- *   php zenx_house_cleaning_cron.php --run     # archive/purge per Tools > zenX House Cleaning
+ *   php zenx_house_cleaning_cron.php          counts only, changes nothing
+ *   php zenx_house_cleaning_cron.php --run    cleans the tasks set to Automatic
  *
- * Gates for any real run: the House Cleaning master switch must be
- * on, and purging additionally needs each module's own purge
- * switch on (both default OFF). Export-before-purge and the audit
- * log apply exactly as on the settings page. Schedule --run daily,
- * for example:
- *   20 3 * * * www-data /usr/bin/php /path/to/zc_plugins/ZenxHouseCleaning/v1.0.0/cron/zenx_house_cleaning_cron.php --run >> /path/to/private/house-cleaning.log 2>&1
+ * Run it daily. The path contains the version folder, so update the
+ * schedule after an upgrade.
  *
  * @license GNU General Public License v2.0
  */
 if (PHP_SAPI !== 'cli') {
     http_response_code(403);
-    exit("CLI only.\n");
+    exit("Command line only.\n");
 }
-$pluginDir = dirname(__DIR__);
-$webRoot = dirname(__DIR__, 4) . '/';
-require $webRoot . 'includes/configure.php';
-if (!defined('IS_ADMIN_FLAG')) {
-    define('IS_ADMIN_FLAG', true);
+$zhcRun = in_array('--run', $argv, true);
+chdir(dirname(__DIR__, 4));
+$_SERVER += ['HTTP_HOST' => 'localhost', 'REMOTE_ADDR' => '127.0.0.1', 'HTTP_USER_AGENT' => 'zenX House Cleaning cron', 'REQUEST_METHOD' => 'GET'];
+require 'includes/application_top.php';
+require_once dirname(__DIR__) . '/admin/includes/classes/ZenxHouseCleaning.php';
+
+$zhcInstalled = $db->Execute("SELECT status FROM " . DB_PREFIX . "plugin_control WHERE unique_key = 'ZenxHouseCleaning'");
+if ($zhcInstalled->EOF || (int)$zhcInstalled->fields['status'] !== 1) {
+    exit("zenX House Cleaning is not installed and enabled.\n");
 }
-if (!function_exists('zen_db_input')) {
-    function zen_db_input($value)
-    {
-        return str_replace(['\\', "'", '"', "\0"], ['\\\\', "\\'", '\\"', '\\0'], (string)$value);
+if (!$zhcRun) {
+    foreach (ZenxHouseCleaning::tasks() as $key => $task) {
+        echo $task['label'] . ': ' . ZenxHouseCleaning::count($key) . (ZenxHouseCleaning::isAuto($key) ? ' (automatic)' : '') . "\n";
     }
+    exit("Counts only. Nothing changed.\n");
 }
-
-/** Minimal $db shim (Execute/fields/EOF/MoveNext) over PDO for CLI. */
-class ZenxHouseCleaningCliDb
-{
-    private PDO $pdo;
-
-    public function __construct()
-    {
-        $this->pdo = new PDO(
-            'mysql:host=' . DB_SERVER . ';dbname=' . DB_DATABASE . ';charset=utf8mb4',
-            DB_SERVER_USERNAME,
-            DB_SERVER_PASSWORD,
-            [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]
-        );
-    }
-
-    public function Execute(string $sql)
-    {
-        $stmt = $this->pdo->query($sql);
-        $rows = ($stmt !== false && $stmt->columnCount() > 0) ? $stmt->fetchAll() : [];
-        return new class($rows) {
-            public array $fields = [];
-            public bool $EOF = true;
-            private array $rows;
-            private int $pos = 0;
-
-            public function __construct(array $rows)
-            {
-                $this->rows = array_values($rows);
-                $this->sync();
-            }
-
-            private function sync(): void
-            {
-                $this->EOF = $this->pos >= count($this->rows);
-                $this->fields = $this->EOF ? [] : $this->rows[$this->pos];
-            }
-
-            public function MoveNext(): void
-            {
-                $this->pos++;
-                $this->sync();
-            }
-        };
-    }
+if (ZenxHouseCleaning::setting('ZENX_HC_CRON_ENABLED') !== '1') {
+    exit("Scheduled cleaning is off. Nothing changed.\n");
 }
-
-$GLOBALS['db'] = new ZenxHouseCleaningCliDb();
-require $pluginDir . '/admin/includes/classes/ZenxHouseCleaning.php';
-
-$run = in_array('--run', $argv, true);
-$settings = ZenxHouseCleaning::settings();
-echo '[' . date('Y-m-d H:i:s') . '] zenX House Cleaning mode=' . ($run ? 'run' : 'dry-run')
-    . ' master=' . ($settings['master_enabled'] ? 'on' : 'off') . "\n";
-
-if (!$run) {
-    foreach (ZenxHouseCleaning::dryRun() as $key => $row) {
-        $def = ZenxHouseCleaning::modules()[$key];
-        echo '- ' . $def['label'] . ': ' . ($row['installed']
-            ? $row['total'] . ' records, ' . $row['archive'] . ' would archive, ' . $row['purge'] . ' would purge'
-            : 'not installed') . "\n";
-    }
-    echo "Dry run only. Nothing archived or purged.\n";
-    exit(0);
+$zhcLines = ZenxHouseCleaning::runAutomatic('cron');
+echo ($zhcLines ? implode("\n", $zhcLines) : 'Nothing to clean.') . "\n";
+if ($zhcLines && ZenxHouseCleaning::setting('ZENX_HC_EMAIL_ON') === '1') {
+    $zhcTo = ZenxHouseCleaning::setting('ZENX_HC_EMAIL_TO') ?: STORE_OWNER_EMAIL_ADDRESS;
+    $zhcText = implode("\n", $zhcLines);
+    zen_mail($zhcTo, $zhcTo, STORE_NAME . ': house cleaning summary', $zhcText, STORE_NAME, EMAIL_FROM, ['EMAIL_MESSAGE_HTML' => nl2br(htmlspecialchars($zhcText))], 'default');
 }
-
-$summary = ZenxHouseCleaning::run('cron');
-if (empty($summary['master_enabled'])) {
-    echo "Master switch is off. Nothing archived or purged.\n";
-    exit(0);
-}
-foreach ($summary['modules'] as $key => $r) {
-    echo '- ' . ZenxHouseCleaning::modules()[$key]['label'] . ': archived ' . $r['archived']
-        . ', purged ' . $r['purged']
-        . ($r['export_file'] !== '' ? ', export ' . basename($r['export_file']) : '')
-        . ($r['note'] !== '' ? ' (' . $r['note'] . ')' : '') . "\n";
-}
-exit(0);

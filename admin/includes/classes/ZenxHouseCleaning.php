@@ -1,1033 +1,574 @@
 <?php
-if (!defined('IS_ADMIN_FLAG') && PHP_SAPI !== 'cli') { die('Illegal Access'); }
 /**
- * zenX House Cleaning (data retention) - v1.0.0.
- *
- * One settings page (Tools > zenX House Cleaning) that decides how
- * long each module's old records stay in the working lists:
- * archive after X days, purge after Y days, purge on/off (OFF by
- * default - purging is destructive), export before purge on/off.
- * Settings live in the configuration table as ZENX_RETENTION_*.
- *
- * Safety rules, enforced in the eligibility queries themselves:
- *  - Nothing purges unless BOTH the master switch and that
- *    module's purge switch are on. Both default OFF.
- *  - Never purge: orders, order payments/refunds, Zen Books
- *    bills/payments/payroll, saved checks, house credit ledger,
- *    returns tied to a refund, converted quotes. Those tables are
- *    simply never touched here; refund/converted guards are also
- *    written into the returns/quotes queries.
- *  - When export-before-purge is on (default) the rows are written
- *    to a JSON export file first; if the export fails, that
- *    module's purge is skipped.
- *  - Every archive/purge/skip writes an audit row.
- *  - Dry-run counts are read-only SELECTs.
- *  - A run archives/purges at most BATCH_LIMIT records per module.
- *
- * "Archive" records the record in zenx_house_cleaning_archived so
- * module lists can hide it from the working view; the record
- * itself is not changed. Modules that are not installed (their
- * table is missing) show as not installed and are skipped.
+ * zenX House Cleaning - engine. Copy first, then delete: a copy goes to
+ * the holding area (restorable), except data the store rebuilds itself
+ * and the admin activity log, which is written to a CSV file.
  *
  * @license GNU General Public License v2.0
  */
+if (!defined('TABLE_CONFIGURATION')) { die('Illegal Access'); }
+
+require_once __DIR__ . '/ZenxHouseCleaningTasks.php';
+
 class ZenxHouseCleaning
 {
-    public const BATCH_LIMIT = 500;
+    /** key => [title, default, help] */
+    public const SETTINGS = [
+        'ZENX_HC_CRON_ENABLED' => ['Scheduled cleaning on', '0', 'The scheduled job cleans only what is ticked Automatic.'],
+        'ZENX_HC_HOLD_DAYS' => ['Days to keep removed items for Restore', '30', '0 keeps them until you delete them.'],
+        'ZENX_HC_BATCH_LIMIT' => ['Most records per task per run', '500', ''],
+        'ZENX_HC_PAGE_SIZE' => ['Items shown on Review and Restore', '50', ''],
+        'ZENX_HC_LOG_DAYS' => ['Days to keep the House Cleaning history', '730', ''],
+        'ZENX_HC_EMAIL_ON' => ['Email a summary after scheduled runs', '0', ''],
+        'ZENX_HC_EMAIL_TO' => ['Summary email address', '', 'Blank sends to the store owner.'],
+        'ZENX_HC_IMAGE_SKIP' => ['Image folders never checked', 'banners,uploads,icons,template_icons,payment,small', 'Folder names inside images/, separated by commas.'],
+        'ZENX_HC_IMAGE_ROOT' => ['Also check the top images folder', '0', 'Site graphics often live there, so review carefully.'],
+    ];
 
-    private static ?array $modulesCache = null;
-    private static array $columnCache = [];
+    private static ?array $tasks = null;
+    private static array $columns = [];
 
-    /**
-     * All retention modules: built-ins plus any registered by other
-     * installed plugins (see README "House Cleaning providers").
-     * A provider registers either by returning an array from
-     * zc_plugins/<Plugin>/<version>/admin/includes/extra_datafiles/
-     * zenx_house_cleaning_provider.php (only read when that plugin
-     * is enabled in plugin_control, so absent/disabled modules are
-     * never queried), or from an observer on
-     * NOTIFY_ZENX_HOUSE_CLEANING_PROVIDERS adding to $providers.
-     */
-    public static function modules(): array
+    public static function tableExists(string $table): bool
     {
-        if (self::$modulesCache !== null) { return self::$modulesCache; }
-        $modules = self::builtinModules();
-        foreach (self::registeredProviders() as $key => $def) {
-            if (!isset($modules[$key])) { $modules[$key] = $def; }
-        }
-        return self::$modulesCache = $modules;
+        return self::columns($table) !== [];
     }
 
-    private static function registeredProviders(): array
+    /** column => true when part of the primary key; [] when no table. */
+    public static function columns(string $table): array
     {
-        $providers = [];
-        // Observer hook (admin requests where the notifier exists).
-        if (isset($GLOBALS['zco_notifier']) && is_object($GLOBALS['zco_notifier'])) {
-            try { $GLOBALS['zco_notifier']->notify('NOTIFY_ZENX_HOUSE_CLEANING_PROVIDERS', [], $providers); } catch (Throwable $e) {}
+        if (!isset(self::$columns[$table])) {
+            $out = [];
+            foreach (self::rows("SELECT COLUMN_NAME AS c, COLUMN_KEY AS k FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '"
+                . zen_db_input($table) . "' ORDER BY ORDINAL_POSITION") as $r) {
+                $out[(string)$r['c']] = $r['k'] === 'PRI';
+            }
+            self::$columns[$table] = $out;
         }
-        // Provider files in enabled plugins (also works from cron).
-        foreach (self::providerFiles() as $file) {
-            try {
-                $def = include $file;
-                if (is_array($def)) {
-                    // One provider, or a list of providers keyed by module key.
-                    if (isset($def['table']) || isset($def['label'])) { $def = [$def['key'] ?? '' => $def]; }
-                    foreach ($def as $k => $d) { if (is_array($d)) { $providers[(string)($d['key'] ?? $k)] = $d; } }
-                }
-            } catch (Throwable $e) {}
-        }
-        $out = [];
-        foreach ($providers as $key => $def) {
-            $clean = self::validateProvider((string)$key, is_array($def) ? $def : []);
-            if ($clean !== null) { $out[$clean['key']] = $clean; }
-        }
-        return $out;
+        return self::$columns[$table];
     }
 
-    private static function providerFiles(): array
-    {
-        $root = defined('DIR_FS_CATALOG') ? rtrim((string)DIR_FS_CATALOG, '/') . '/zc_plugins' : '';
-        if ($root === '' || !is_dir($root)) {
-            // Class lives in zc_plugins/ZenxAdminSkin/<version>/admin/includes/classes/
-            $guess = dirname(__DIR__, 5);
-            $root = basename($guess) === 'zc_plugins' ? $guess : '';
-        }
-        if ($root === '' || !is_dir($root)) { return []; }
-        $enabled = self::enabledPlugins();
-        $files = [];
-        foreach ((array)glob($root . '/*/*/admin/includes/extra_datafiles/zenx_house_cleaning_provider.php') as $file) {
-            $parts = explode('/', str_replace('\\', '/', $file));
-            $version = $parts[count($parts) - 5] ?? '';
-            $plugin = $parts[count($parts) - 6] ?? '';
-            if ($enabled !== null && !isset($enabled[strtolower($plugin) . '|' . strtolower($version)])) { continue; }
-            $files[] = $file;
-        }
-        sort($files);
-        return $files;
-    }
-
-    /** Enabled plugin folder|version set, or null when plugin_control is unavailable. */
-    private static function enabledPlugins(): ?array
+    public static function rows(string $sql): array
     {
         global $db;
-        if (!isset($db) || !self::tableExists(self::prefix() . 'plugin_control')
-            || !self::columnExists(self::prefix() . 'plugin_control', 'unique_key')
-            || !self::columnExists(self::prefix() . 'plugin_control', 'status')) { return null; }
         $out = [];
-        try {
-            $r = $db->Execute("SELECT unique_key, version FROM " . self::prefix() . "plugin_control WHERE status=1");
-            while (!$r->EOF) { $out[strtolower((string)$r->fields['unique_key']) . '|' . strtolower((string)($r->fields['version'] ?? ''))] = true; $r->MoveNext(); }
-        } catch (Throwable $e) { return null; }
+        $r = $db->Execute($sql);
+        while (!$r->EOF) {
+            $out[] = $r->fields;
+            $r->MoveNext();
+        }
         return $out;
     }
 
-    private static function validateProvider(string $key, array $def): ?array
+    /** A write without Zen Cart's fatal error page; true on success. */
+    private static function quietly(string $sql): bool
     {
-        $key = strtoupper(preg_replace('/[^A-Za-z0-9_]/', '', $key));
-        if ($key === '' || strlen($key) > 24) { return null; }
-        $ident = static fn($v) => is_string($v) && preg_match('/^[A-Za-z0-9_]+$/', $v) ? $v : null;
-        $table = $ident($def['table'] ?? null);
-        $id = $ident($def['id'] ?? null);
-        if ($table === null || $id === null) { return null; }
-        $cols = [];
-        foreach ((array)($def['columns'] ?? []) as $c) { if ($ident($c)) { $cols[] = $c; } }
-        $children = [];
-        foreach ((array)($def['children'] ?? []) as $child) {
-            if (is_array($child) && $ident($child[0] ?? null) && $ident($child[1] ?? null)) { $children[] = [$child[0], $child[1]]; }
+        global $db;
+        $was = $db->dieOnErrors;
+        $db->dieOnErrors = false;
+        $db->error_number = 0;
+        try {
+            $db->Execute($sql);
+            $ok = (int)$db->error_number === 0;
+        } catch (Throwable $e) {
+            $ok = false;
         }
-        $review = [];
-        foreach (['reference','date','status','customer','amount','detail'] as $f) {
-            $review[$f] = isset($def['review'][$f]) && is_string($def['review'][$f]) ? $def['review'][$f] : "''";
-            if ($ident($review[$f])) { $cols[] = $review[$f]; }
+        $db->dieOnErrors = $was;
+        return $ok;
+    }
+
+    public static function setting(string $key): string
+    {
+        $r = self::rows("SELECT configuration_value AS v FROM " . TABLE_CONFIGURATION . " WHERE configuration_key = '" . zen_db_input($key) . "' LIMIT 1");
+        return $r ? (string)$r[0]['v'] : (string)(self::SETTINGS[$key][1] ?? '');
+    }
+
+    public static function saveSetting(string $key, string $value): void
+    {
+        global $db;
+        if (self::rows("SELECT 1 AS x FROM " . TABLE_CONFIGURATION . " WHERE configuration_key = '" . zen_db_input($key) . "'")) {
+            $db->Execute("UPDATE " . TABLE_CONFIGURATION . " SET configuration_value = '" . zen_db_input($value) . "', last_modified = now() WHERE configuration_key = '" . zen_db_input($key) . "'");
+            return;
         }
-        $statuses = [];
-        foreach ((array)($def['statuses'] ?? []) as $st) { if (is_string($st) && $st !== '') { $statuses[] = $st; } }
-        $dateCols = [];
-        foreach ((array)($def['date_columns'] ?? ['date_added']) as $c) { if ($ident($c)) { $dateCols[] = $c; $cols[] = $c; } }
-        if ($dateCols === []) { $dateCols = ['date_added']; $cols[] = 'date_added'; }
-        $statusCol = $ident($def['status_column'] ?? 'status') ?? 'status';
-        if ($statuses !== []) { $cols[] = $statusCol; }
-        return [
-            'key' => $key,
-            'label' => substr((string)($def['label'] ?? $key), 0, 80),
-            'table' => $table, 'id' => $id,
-            'archive' => max(0, (int)($def['archive'] ?? 365)),
-            'purge' => max(0, (int)($def['purge'] ?? 1095)),
-            'note' => substr((string)($def['note'] ?? 'Registered by its module.'), 0, 500),
-            'provider' => true,
-            'statuses' => $statuses, 'status_column' => $statusCol,
-            'date_columns' => $dateCols,
-            'extra_where' => is_string($def['extra_where'] ?? null) ? $def['extra_where'] : '',
-            'never_purge_where' => is_string($def['never_purge_where'] ?? null) ? $def['never_purge_where'] : '',
-            'where' => is_callable($def['where'] ?? null) ? $def['where'] : null,
-            'columns' => array_values(array_unique(array_merge([$id], $cols))),
-            'children' => $children,
-            'review' => $review,
-        ];
+        // Group 6 is Zen Cart's hidden module-settings group.
+        $db->Execute("INSERT INTO " . TABLE_CONFIGURATION . " (configuration_title, configuration_key, configuration_value, configuration_description, configuration_group_id, sort_order, date_added) VALUES ('"
+            . zen_db_input(self::SETTINGS[$key][0] ?? $key) . "', '" . zen_db_input($key) . "', '" . zen_db_input($value) . "', 'Set in Tools > zenX House Cleaning.', 6, 0, now())");
     }
 
-    /** Built-in module definitions: label, table, id column, defaults, note. */
-    private static function builtinModules(): array
+    public static function num(string $key, int $min, int $max): int
     {
-        return [
-            'QUOTES' => [
-                'label' => 'Quotes', 'table' => 'zenx_quote_quotes', 'id' => 'quote_id',
-                'archive' => 365, 'purge' => 1095,
-                'note' => 'Expired or declined quotes only. Drafts never sent purge after 1 year. Converted quotes (tied to an order) are never purged.',
-            ],
-            'RETURNS' => [
-                'label' => 'Returns (RMA)', 'table' => 'zenx_rma_requests', 'id' => 'rma_id',
-                'archive' => 1095, 'purge' => 2555,
-                'note' => 'Finished returns only. A return tied to a refund, store credit or exchange is never purged.',
-            ],
-            'FRAUD' => [
-                'label' => 'Fraud Guard', 'table' => 'zenx_fraud_flags', 'id' => 'flag_id',
-                'archive' => 365, 'purge' => 1095,
-                'note' => 'Cleared flags only. Open flags and the blocklist are never purged.',
-            ],
-            'CART' => [
-                'label' => 'Cart Abandonment history', 'table' => 'zenx_abandoned_cart_history', 'id' => 'history_id',
-                'archive' => 14, 'purge' => 14,
-                'note' => 'Send history only, kept 14 days (the Cart Abandonment module already cleans this up itself).',
-            ],
-            'EXPIRY' => [
-                'label' => 'Expiry batches', 'table' => 'zenx_adhesive_expiry_batches', 'id' => 'id',
-                'archive' => 90, 'purge' => 365,
-                'note' => 'Days count from the batch expiry date, and only batches already past expiry count. Default purge is 1 year after expiry.',
-            ],
-            'SAMPLE' => [
-                'label' => 'Sample Orders', 'table' => 'zenx_sample_orders', 'id' => 'sample_order_id',
-                'archive' => 365, 'purge' => 1095,
-                'note' => 'Finished sample requests only (shipped, completed or cancelled).',
-            ],
-            'CHECKDRAFTS' => [
-                'label' => 'Check drafts', 'table' => 'zenx_check_drafts', 'id' => 'draft_id',
-                'archive' => 180, 'purge' => 365,
-                'note' => 'Unfinished drafts only (draft or paused). Saved checks and deposited/cleared checks are never purged. Recurring schedules are manual only.',
-            ],
-            'LOGS' => [
-                'label' => 'Logs (myDEBUG etc.)', 'table' => null, 'id' => null,
-                'archive' => 30, 'purge' => 30,
-                'note' => 'Log files in the store logs folder, by file age. Rotate at 30 days.',
-            ],
-            'DBCACHE' => [
-                'label' => 'db_cache', 'table' => 'db_cache', 'id' => null,
-                'archive' => 7, 'purge' => 7,
-                'note' => 'Regenerable query cache. Safe to clear; it rebuilds itself. Default clears entries older than 7 days.',
-            ],
-        ];
+        return max($min, min($max, (int)self::setting($key)));
     }
 
-    public static function neverPurgeList(): array
-    {
-        return [
-            'Orders',
-            'Order payments and refunds',
-            'Zen Books bills, payments and payroll',
-            'Saved checks',
-            'House credit ledger',
-            'Returns tied to a refund',
-            'Converted quotes (tied to an order)',
-            'Fraud blocklist',
-        ];
-    }
-
-    private static function prefix(): string
-    {
-        return defined('DB_PREFIX') ? (string)DB_PREFIX : '';
-    }
-
-    public static function auditTable(): string
-    {
-        return self::prefix() . 'zenx_house_cleaning_audit';
-    }
-
-    public static function archivedTable(): string
-    {
-        return self::prefix() . 'zenx_house_cleaning_archived';
-    }
-
-    public static function excludedTable(): string
-    {
-        return self::prefix() . 'zenx_house_cleaning_excluded';
-    }
-
-    public static function reviewedTable(): string
-    {
-        return self::prefix() . 'zenx_house_cleaning_reviewed';
-    }
-
-    /** Create audit + archived tables if missing (install/upgrade/page repair). */
     public static function ensureSchema(): void
     {
         global $db;
-        if (!isset($db)) {
-            return;
-        }
-        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::auditTable() . " (
-            audit_id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-            run_at DATETIME NOT NULL,
-            actor VARCHAR(64) NOT NULL DEFAULT '',
-            module VARCHAR(32) NOT NULL DEFAULT '',
-            action VARCHAR(32) NOT NULL DEFAULT '',
-            record_count INT NOT NULL DEFAULT 0,
-            export_file VARCHAR(255) NOT NULL DEFAULT '',
-            detail VARCHAR(255) NOT NULL DEFAULT '',
-            PRIMARY KEY (audit_id),
-            KEY idx_run_at (run_at)
-        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
-        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::archivedTable() . " (
-            module VARCHAR(32) NOT NULL,
-            record_id INT UNSIGNED NOT NULL,
-            archived_at DATETIME NOT NULL,
-            PRIMARY KEY (module, record_id)
-        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
-        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::excludedTable() . " (
-            module VARCHAR(32) NOT NULL,
-            kind VARCHAR(16) NOT NULL,
-            record_key VARCHAR(191) NOT NULL,
-            excluded_at DATETIME NOT NULL,
-            actor VARCHAR(64) NOT NULL DEFAULT '',
-            PRIMARY KEY (module, kind, record_key)
-        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
-        $db->Execute("CREATE TABLE IF NOT EXISTS " . self::reviewedTable() . " (
-            module VARCHAR(32) NOT NULL,
-            kind VARCHAR(16) NOT NULL,
-            record_key VARCHAR(191) NOT NULL,
-            reviewed_at DATETIME NOT NULL,
-            actor VARCHAR(64) NOT NULL DEFAULT '',
-            PRIMARY KEY (module, kind, record_key)
-        ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4");
+        $p = DB_PREFIX;
+        $db->Execute("CREATE TABLE IF NOT EXISTS {$p}zenx_hc_holding (hold_id INT UNSIGNED NOT NULL AUTO_INCREMENT, task VARCHAR(40) NOT NULL, kind VARCHAR(8) NOT NULL,
+            label VARCHAR(255) NOT NULL DEFAULT '', payload LONGTEXT NOT NULL, held_at DATETIME NOT NULL, actor VARCHAR(64) NOT NULL DEFAULT '', PRIMARY KEY (hold_id), KEY idx_held (held_at))");
+        $db->Execute("CREATE TABLE IF NOT EXISTS {$p}zenx_hc_keep (task VARCHAR(40) NOT NULL, key_hash CHAR(32) NOT NULL, label VARCHAR(255) NOT NULL DEFAULT '', PRIMARY KEY (task, key_hash))");
+        $db->Execute("CREATE TABLE IF NOT EXISTS {$p}zenx_hc_log (log_id INT UNSIGNED NOT NULL AUTO_INCREMENT, run_at DATETIME NOT NULL, actor VARCHAR(64) NOT NULL DEFAULT '',
+            task VARCHAR(40) NOT NULL DEFAULT '', action VARCHAR(24) NOT NULL, record_count INT NOT NULL DEFAULT 0, detail VARCHAR(255) NOT NULL DEFAULT '', PRIMARY KEY (log_id), KEY idx_run (run_at))");
+        $db->Execute("CREATE TABLE IF NOT EXISTS {$p}zenx_hc_rules (rule_id INT UNSIGNED NOT NULL AUTO_INCREMENT, label VARCHAR(80) NOT NULL, table_name VARCHAR(64) NOT NULL,
+            date_column VARCHAR(64) NOT NULL, days INT NOT NULL DEFAULT 365, status_column VARCHAR(64) NOT NULL DEFAULT '', status_values VARCHAR(255) NOT NULL DEFAULT '',
+            child_table VARCHAR(64) NOT NULL DEFAULT '', child_column VARCHAR(64) NOT NULL DEFAULT '', PRIMARY KEY (rule_id))");
     }
 
-    public static function schemaOk(): bool
-    {
-        return self::tableExists(self::auditTable()) && self::tableExists(self::archivedTable()) && self::tableExists(self::excludedTable()) && self::tableExists(self::reviewedTable());
-    }
-
-    private static function tableExists(string $table): bool
+    public static function log(string $actor, string $task, string $action, int $count, string $detail = ''): void
     {
         global $db;
-        if (!isset($db)) {
+        $db->Execute("INSERT INTO " . DB_PREFIX . "zenx_hc_log (run_at, actor, task, action, record_count, detail) VALUES (now(), '" . zen_db_input(mb_substr($actor, 0, 64)) . "', '"
+            . zen_db_input($task) . "', '" . zen_db_input($action) . "', " . $count . ", '" . zen_db_input(mb_substr($detail, 0, 255)) . "')");
+    }
+
+    // ---- tasks ---------------------------------------------------
+
+    /** Every task whose tables exist on this store. */
+    public static function tasks(): array
+    {
+        if (self::$tasks === null) {
+            self::$tasks = array_filter(ZenxHouseCleaningTasks::all(), [self::class, 'usable']);
+        }
+        return self::$tasks;
+    }
+
+    private static function usable(array $task): bool
+    {
+        if ($task['type'] !== 'rows') {
+            return true;
+        }
+        $cols = self::columns(DB_PREFIX . $task['table']);
+        if (array_diff(array_merge($task['key'], $task['needs']), array_keys($cols)) !== []) {
             return false;
         }
-        try {
-            $r = $db->Execute("SELECT COUNT(*) AS c FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='" . zen_db_input($table) . "'");
-            return !$r->EOF && (int)$r->fields['c'] > 0;
-        } catch (Throwable $e) {
-            return false;
-        }
-    }
-
-    private static function columnExists(string $table, string $column): bool
-    {
-        global $db;
-        $cacheKey = $table . '.' . $column;
-        if (isset(self::$columnCache[$cacheKey])) { return self::$columnCache[$cacheKey]; }
-        if (!isset($db)) { return self::$columnCache[$cacheKey] = false; }
-        try {
-            $r = $db->Execute("SELECT COUNT(*) AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='"
-                . zen_db_input($table) . "' AND COLUMN_NAME='" . zen_db_input($column) . "'");
-            return self::$columnCache[$cacheKey] = (!$r->EOF && (int)$r->fields['c'] > 0);
-        } catch (Throwable $e) {
-            return self::$columnCache[$cacheKey] = false;
-        }
-    }
-
-    /** Columns House Cleaning queries for a built-in module. Missing any = skip, never query. */
-    private static function requiredColumns(string $key, array $def): array
-    {
-        if (!empty($def['provider'])) { return $def['columns'] ?? [$def['id']]; }
-        $map = [
-            'QUOTES' => ['quote_id','status','expiry_date','orders_id','last_modified','date_added','sent_date','quote_number','customer_name','customer_email','total','fulfillment'],
-            'RETURNS' => ['rma_id','status','refund_amount','resolution','exchange_order_id','completed_date','last_modified','date_added','rma_number','customer_name','customer_email','items_total','orders_id'],
-            'FRAUD' => ['flag_id','status','reviewed_at','last_modified','date_added','orders_id','customers_email','order_total','level','score'],
-            'CART' => ['history_id','date_added','status','email_address','step','detail'],
-            'EXPIRY' => ['id','expiry_date','products_id','status','batch_qty','expiry_label','location'],
-            'SAMPLE' => ['sample_order_id','status','date_modified','date_added','customer_name','customer_email','total','fulfillment'],
-            'CHECKDRAFTS' => ['draft_id','status','last_modified','date_added','draft_number','customer_name','payee_name','amount','memo'],
-            'DBCACHE' => ['cache_entry_name','cache_entry_created'],
-        ];
-        return $map[$key] ?? [$def['id']];
-    }
-
-    /**
-     * Installed = table exists AND every column we query exists.
-     * Zen Cart dies on a bad-column query (dieOnErrors), so checking
-     * the table alone is not enough for older/partial installs.
-     * Returns [installed, reason] - reason: '', 'not installed',
-     * or 'incomplete table (missing columns)'.
-     */
-    public static function moduleStatus(string $key): array
-    {
-        $def = self::modules()[$key] ?? null;
-        if ($def === null) { return [false, 'not installed']; }
-        if ($key === 'LOGS') {
-            return self::logsDir() !== '' ? [true, ''] : [false, 'not installed'];
-        }
-        if ($def['table'] === null || !self::tableExists(self::prefix() . $def['table'])) {
-            return [false, 'not installed'];
-        }
-        foreach (self::requiredColumns($key, $def) as $col) {
-            if (!self::columnExists(self::prefix() . $def['table'], $col)) {
-                return [false, 'incomplete table (missing columns) - skipped'];
+        foreach ($task['children'] as [$table, $map]) {
+            $child = self::columns(DB_PREFIX . $table);
+            if ($child !== [] && array_diff(array_keys($map), array_keys($child)) !== []) {
+                return false;
             }
         }
-        return [true, ''];
+        return true;
     }
 
-    public static function moduleInstalled(string $key): bool
+    public static function code(string $key): string
     {
-        return self::moduleStatus($key)[0];
+        return strtoupper(preg_replace('/[^A-Za-z0-9_]/', '', $key));
     }
 
-    /** All settings with defaults applied. */
-    public static function settings(): array
+    public static function days(string $key): int
     {
-        $out = ['master_enabled' => self::configValue('ZENX_RETENTION_ENABLED', '0') === '1', 'modules' => [],
-            'review_per_page' => max(5, min(200, (int)self::configValue('ZENX_RETENTION_REVIEW_PER_PAGE', '25'))),
-            'review_valid_days' => max(1, min(365, (int)self::configValue('ZENX_RETENTION_REVIEW_VALID_DAYS', '30'))),
-            'require_review' => self::configValue('ZENX_RETENTION_REQUIRE_REVIEW', '1') === '1'];
-        foreach (self::modules() as $key => $def) {
-            $out['modules'][$key] = [
-                'archive_days' => max(0, (int)self::configValue('ZENX_RETENTION_' . $key . '_ARCHIVE_DAYS', (string)$def['archive'])),
-                'purge_days' => max(0, (int)self::configValue('ZENX_RETENTION_' . $key . '_PURGE_DAYS', (string)$def['purge'])),
-                'purge_enabled' => self::configValue('ZENX_RETENTION_' . $key . '_PURGE_ENABLED', '0') === '1',
-                'export_before_purge' => self::configValue('ZENX_RETENTION_' . $key . '_EXPORT_BEFORE_PURGE', '1') === '1',
-            ];
+        $task = self::tasks()[$key];
+        $stored = self::setting('ZENX_HC_' . self::code($key) . '_DAYS');
+        return max((int)$task['min_days'], min(36500, $stored === '' ? (int)$task['days'] : (int)$stored));
+    }
+
+    public static function isAuto(string $key): bool
+    {
+        return !empty(self::tasks()[$key]['auto_ok']) && self::setting('ZENX_HC_' . self::code($key) . '_AUTO') === '1';
+    }
+
+    private static function where(array $task, int $days): string
+    {
+        $where = is_callable($task['where']) ? (string)($task['where'])($days) : (string)$task['where'];
+        $where = str_replace(['{days}', '{p}', '{t}'], [(string)$days, DB_PREFIX, DB_PREFIX . $task['table']], $where);
+        return $where === '' ? '1=0' : '(' . $where . ')';
+    }
+
+    public static function kept(string $key): array
+    {
+        $out = [];
+        foreach (self::rows("SELECT key_hash, label FROM " . DB_PREFIX . "zenx_hc_keep WHERE task = '" . zen_db_input($key) . "'") as $r) {
+            $out[$r['key_hash']] = $r['label'];
         }
         return $out;
     }
 
-    private static function configValue(string $key, string $default): string
+    /** What would be cleaned now, leaving out kept items. */
+    public static function eligible(string $key, int $limit): array
     {
-        if (defined($key)) {
-            return (string)constant($key);
+        $task = self::tasks()[$key] ?? null;
+        if ($task === null) {
+            return [];
         }
-        global $db;
-        if (isset($db)) {
-            try {
-                $table = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION : self::prefix() . 'configuration';
-                $r = $db->Execute("SELECT configuration_value FROM " . $table . " WHERE configuration_key='" . zen_db_input($key) . "' LIMIT 1");
-                if (!$r->EOF) {
-                    return (string)$r->fields['configuration_value'];
+        $kept = self::kept($key);
+        $out = [];
+        if ($task['type'] === 'files') {
+            foreach (($task['list'])(self::days($key)) as $path => $label) {
+                if (!isset($kept[md5($path)]) && count($out) < $limit) {
+                    $out[] = ['id' => md5($path), 'label' => $label, 'key' => $path];
                 }
-            } catch (Throwable $e) {
+            }
+            return $out;
+        }
+        $keys = implode(', ', $task['key']);
+        $label = str_replace('{p}', DB_PREFIX, $task['label_sql'] !== '' ? $task['label_sql'] : "''");
+        foreach (self::rows("SELECT " . $keys . ", (" . $label . ") AS zhc_label FROM " . DB_PREFIX . $task['table']
+            . " WHERE " . self::where($task, self::days($key)) . " ORDER BY " . $keys . " LIMIT " . ($limit + count($kept))) as $row) {
+            $values = array_map(static fn($c) => (string)$row[$c], $task['key']);
+            $id = md5(json_encode($values, JSON_INVALID_UTF8_SUBSTITUTE));
+            if (!isset($kept[$id]) && count($out) < $limit) {
+                $text = trim((string)$row['zhc_label']);
+                // Never print a session key.
+                $name = $key === 'sessions' ? 'Session' : '#' . implode('/', $values);
+                $out[] = ['id' => $id, 'label' => $name . ($text === '' ? '' : ' - ' . mb_substr($text, 0, 160)), 'key' => $values];
             }
         }
-        return $default;
+        return $out;
     }
 
-    /** Seed every ZENX_RETENTION_* key with its default if missing. Never overwrites. */
-    public static function seedConfig(): void
+    public static function count(string $key): int
+    {
+        $task = self::tasks()[$key];
+        if ($task['type'] === 'files') {
+            return count(self::eligible($key, PHP_INT_MAX));
+        }
+        $r = self::rows("SELECT COUNT(*) AS c FROM " . DB_PREFIX . $task['table'] . " WHERE " . self::where($task, self::days($key)));
+        return max(0, (int)$r[0]['c'] - count(self::kept($key)));
+    }
+
+    public static function keep(string $key, array $item): void
     {
         global $db;
-        if (!isset($db)) {
-            return;
-        }
-        $table = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION : self::prefix() . 'configuration';
-        if (!self::tableExists($table) || !self::columnExists($table, 'configuration_key')) { return; }
-        $g = $db->Execute("SELECT configuration_group_id FROM " . $table . " WHERE configuration_key='STORE_NAME'");
-        $groupId = !$g->EOF ? (int)$g->fields['configuration_group_id'] : 1;
-        $rows = ['ZENX_RETENTION_ENABLED' => ['zenX House Cleaning runner on', '0'],
-            'ZENX_RETENTION_REVIEW_PER_PAGE' => ['House Cleaning review records per page', '25'],
-            'ZENX_RETENTION_REVIEW_VALID_DAYS' => ['House Cleaning purge review valid days', '30'],
-            'ZENX_RETENTION_REQUIRE_REVIEW' => ['House Cleaning require review before purge', '1']];
-        foreach (self::modules() as $key => $def) {
-            $rows['ZENX_RETENTION_' . $key . '_ARCHIVE_DAYS'] = ['House Cleaning ' . $def['label'] . ' archive after days', (string)$def['archive']];
-            $rows['ZENX_RETENTION_' . $key . '_PURGE_DAYS'] = ['House Cleaning ' . $def['label'] . ' purge after days', (string)$def['purge']];
-            $rows['ZENX_RETENTION_' . $key . '_PURGE_ENABLED'] = ['House Cleaning ' . $def['label'] . ' purge enabled', '0'];
-            $rows['ZENX_RETENTION_' . $key . '_EXPORT_BEFORE_PURGE'] = ['House Cleaning ' . $def['label'] . ' export before purge', '1'];
-        }
-        foreach ($rows as $key => [$title, $default]) {
-            $q = $db->Execute("SELECT configuration_id FROM " . $table . " WHERE configuration_key='" . zen_db_input($key) . "'");
-            if ($q->EOF) {
-                $db->Execute("INSERT INTO " . $table . " (configuration_title, configuration_key, configuration_value,"
-                    . " configuration_description, configuration_group_id, sort_order, last_modified, date_added, use_function, set_function)"
-                    . " VALUES ('" . zen_db_input($title) . "', '" . zen_db_input($key) . "', '" . zen_db_input($default) . "',"
-                    . " 'Set in Tools > zenX House Cleaning. Default: " . zen_db_input($default) . "', " . $groupId . ", 910, now(), now(), NULL, NULL)");
-            }
-        }
+        $db->Execute("REPLACE INTO " . DB_PREFIX . "zenx_hc_keep (task, key_hash, label) VALUES ('" . zen_db_input($key) . "', '" . zen_db_input($item['id']) . "', '" . zen_db_input(mb_substr($item['label'], 0, 255)) . "')");
     }
 
-    public static function removeConfig(): void
+    public static function unkeep(string $key, string $id): void
     {
         global $db;
-        if (!isset($db)) {
-            return;
-        }
-        $table = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION : self::prefix() . 'configuration';
-        if (!self::tableExists($table) || !self::columnExists($table, 'configuration_key')) { return; }
-        $db->Execute("DELETE FROM " . $table . " WHERE configuration_key LIKE 'ZENX\\_RETENTION\\_%'");
+        $db->Execute("DELETE FROM " . DB_PREFIX . "zenx_hc_keep WHERE task = '" . zen_db_input($key) . "' AND key_hash = '" . zen_db_input($id) . "'");
     }
 
-    /** Save settings from the page. $values: master_enabled + per-module arrays. */
-    public static function saveSettings(array $values): void
+    // ---- cleaning ----------------------------------------------
+
+    /** Clean eligible items; $only limits it to ticked ids. */
+    public static function clean(string $key, string $actor, ?array $only = null): array
+    {
+        $task = self::tasks()[$key] ?? null;
+        $result = ['done' => 0, 'failed' => 0];
+        if ($task === null) {
+            return $result;
+        }
+        $limit = self::num('ZENX_HC_BATCH_LIMIT', 1, 5000);
+        $items = self::eligible($key, $only === null ? $limit : 100000);
+        if ($only !== null) {
+            $want = array_flip($only);
+            $items = array_slice(array_values(array_filter($items, static fn($i) => isset($want[$i['id']]))), 0, $limit);
+        }
+        if ($items === []) {
+            return $result;
+        }
+        if ($task['copy'] === 'csv') {
+            $result = self::exportThenDelete($key, $task, $items);
+        } else {
+            foreach ($items as $item) {
+                self::cleanOne($key, $task, $item, $actor) ? $result['done']++ : $result['failed']++;
+            }
+        }
+        self::log($actor, $key, 'cleaned', $result['done'], $result['failed'] ? $result['failed'] . ' left alone (changed, or no copy could be made).' : '');
+        return $result;
+    }
+
+    private static function cleanOne(string $key, array $task, array $item, string $actor): bool
     {
         global $db;
-        if (!isset($db)) {
-            return;
+        if ($task['type'] === 'files') {
+            return self::holdFile($key, $item, $actor);
         }
-        self::seedConfig();
-        $table = defined('TABLE_CONFIGURATION') ? TABLE_CONFIGURATION : self::prefix() . 'configuration';
-        $set = static function (string $key, string $value) use ($db, $table): void {
-            $db->Execute("UPDATE " . $table . " SET configuration_value='" . zen_db_input($value)
-                . "', last_modified=now() WHERE configuration_key='" . zen_db_input($key) . "'");
-        };
-        $set('ZENX_RETENTION_ENABLED', !empty($values['master_enabled']) ? '1' : '0');
-        if (isset($values['review_per_page'])) { $set('ZENX_RETENTION_REVIEW_PER_PAGE', (string)max(5, min(200, (int)$values['review_per_page']))); }
-        if (isset($values['review_valid_days'])) { $set('ZENX_RETENTION_REVIEW_VALID_DAYS', (string)max(1, min(365, (int)$values['review_valid_days']))); }
-        if (isset($values['require_review'])) { $set('ZENX_RETENTION_REQUIRE_REVIEW', !empty($values['require_review']) ? '1' : '0'); }
-        foreach (self::modules() as $key => $def) {
-            if (!isset($values['modules'][$key]) || !self::moduleInstalled($key)) { continue; }
-            $m = is_array($values['modules'][$key]) ? $values['modules'][$key] : [];
-            $set('ZENX_RETENTION_' . $key . '_ARCHIVE_DAYS', (string)max(0, min(36500, (int)($m['archive_days'] ?? $def['archive']))));
-            $set('ZENX_RETENTION_' . $key . '_PURGE_DAYS', (string)max(0, min(36500, (int)($m['purge_days'] ?? $def['purge']))));
-            $set('ZENX_RETENTION_' . $key . '_PURGE_ENABLED', !empty($m['purge_enabled']) ? '1' : '0');
-            $set('ZENX_RETENTION_' . $key . '_EXPORT_BEFORE_PURGE', !empty($m['export_before_purge']) ? '1' : '0');
+        $table = DB_PREFIX . $task['table'];
+        $parts = [];
+        foreach ($task['key'] as $i => $col) {
+            $parts[] = $col . " = '" . zen_db_input($item['key'][$i]) . "'";
         }
+        $match = implode(' AND ', $parts) . ' AND ' . self::where($task, self::days($key));
+        $found = self::rows("SELECT * FROM " . $table . " WHERE " . $match);
+        if (count($found) !== 1) {
+            return false;
+        }
+        $children = [];
+        foreach ($task['children'] as [$childTable, $map]) {
+            if (!self::tableExists(DB_PREFIX . $childTable)) {
+                continue;
+            }
+            $on = [];
+            foreach ($map as $childCol => $parentCol) {
+                $on[] = $childCol . " = '" . zen_db_input((string)$found[0][$parentCol]) . "'";
+            }
+            $on = implode(' AND ', $on);
+            $children[] = ['table' => $childTable, 'where' => $on, 'rows' => self::rows("SELECT * FROM " . DB_PREFIX . $childTable . " WHERE " . $on)];
+        }
+        $holdId = 0;
+        if ($task['copy'] === 'hold') {
+            $data = [['table' => $task['table'], 'rows' => $found]];
+            foreach ($children as $c) {
+                $data[] = ['table' => $c['table'], 'rows' => $c['rows']];
+            }
+            $holdId = self::hold($key, 'rows', $item['label'], $data, $actor);
+            if ($holdId === 0) {
+                return false; // no copy, no delete
+            }
+        }
+        // Parent first, re-testing eligibility: a record that changed since
+        // it was listed stays, and so does everything attached to it.
+        if (!self::quietly("DELETE FROM " . $table . " WHERE " . $match) || $db->affectedRows() < 1) {
+            self::discard($holdId);
+            return false;
+        }
+        foreach ($children as $c) {
+            self::quietly("DELETE FROM " . DB_PREFIX . $c['table'] . " WHERE " . $c['where']);
+        }
+        return true;
     }
 
-    /**
-     * Eligibility WHERE for a module/kind, or null when the module
-     * has no table here (logs / db_cache handled separately).
-     * $days is the archive or purge age for this run.
-     */
-    private static function eligibleWhere(string $key, string $kind, int $days): ?string
+    private static function exportThenDelete(string $key, array $task, array $items): array
     {
-        $cut = "DATE_SUB(NOW(), INTERVAL " . max(0, $days) . " DAY)";
-        $def = self::modules()[$key] ?? null;
-        if ($def !== null && !empty($def['provider'])) {
-            if (is_callable($def['where'] ?? null)) {
-                $where = ($def['where'])($kind, max(0, $days));
-                return is_string($where) && $where !== '' ? '(' . $where . ')' : '1=0';
-            }
-            $parts = [];
-            if (($def['statuses'] ?? []) !== []) {
-                $parts[] = $def['status_column'] . " IN (" . implode(',', array_map(static fn($v) => "'" . zen_db_input($v) . "'", $def['statuses'])) . ")";
-            }
-            $dateExpr = count($def['date_columns']) > 1 ? 'COALESCE(' . implode(', ', $def['date_columns']) . ')' : $def['date_columns'][0];
-            $parts[] = $dateExpr . ' < ' . $cut;
-            if (($def['extra_where'] ?? '') !== '') { $parts[] = '(' . $def['extra_where'] . ')'; }
-            if ($kind === 'purge' && ($def['never_purge_where'] ?? '') !== '') { $parts[] = 'NOT (' . $def['never_purge_where'] . ')'; }
-            return implode(' AND ', $parts);
+        global $db;
+        $result = ['done' => 0, 'failed' => count($items)];
+        $dir = self::storeDir('exports');
+        $col = $task['key'][0];
+        $ids = implode(',', array_map(static fn($i) => "'" . zen_db_input($i['key'][0]) . "'", $items));
+        $match = $col . ' IN (' . $ids . ') AND ' . self::where($task, self::days($key));
+        $rows = self::rows("SELECT * FROM " . DB_PREFIX . $task['table'] . " WHERE " . $match . " ORDER BY " . $col);
+        if ($dir === '' || $rows === []) {
+            return $result;
         }
-        switch ($key) {
-            case 'QUOTES':
-                $finished = "((status='declined') OR (status IN ('sent','viewed','new') AND expiry_date IS NOT NULL AND expiry_date < NOW()))"
-                    . " AND status <> 'converted' AND (orders_id IS NULL OR orders_id = 0)"
-                    . " AND COALESCE(last_modified, date_added) < " . $cut;
-                if ($kind === 'purge') {
-                    $draftDays = min(365, max(0, $days));
-                    $finished = "((" . $finished . ") OR (status='draft' AND sent_date IS NULL"
-                        . " AND (orders_id IS NULL OR orders_id = 0)"
-                        . " AND COALESCE(last_modified, date_added) < DATE_SUB(NOW(), INTERVAL " . $draftDays . " DAY)))";
+        $out = @fopen($dir . '/' . $key . '-' . date('Ymd-His') . '-' . bin2hex(random_bytes(4)) . '.csv', 'x');
+        if ($out === false) {
+            return $result;
+        }
+        $ok = fputcsv($out, array_keys($rows[0]), ',', '"', '') !== false;
+        foreach ($rows as $row) {
+            if (!empty($row['gzpost'])) {
+                $plain = @gzinflate((string)$row['gzpost']);
+                $row['gzpost'] = $plain === false ? base64_encode((string)$row['gzpost']) : $plain;
+            }
+            $ok = $ok && fputcsv($out, array_map([self::class, 'csvSafe'], $row), ',', '"', '') !== false;
+        }
+        $ok = fclose($out) && $ok;
+        // Delete exactly the rows that were written.
+        $written = implode(',', array_map(static fn($r) => "'" . zen_db_input((string)$r[$col]) . "'", $rows));
+        if (!$ok || !self::quietly("DELETE FROM " . DB_PREFIX . $task['table'] . " WHERE " . $col . " IN (" . $written . ")")) {
+            return $result;
+        }
+        $done = (int)$db->affectedRows();
+        return ['done' => $done, 'failed' => max(0, count($items) - $done)];
+    }
+
+    /** Stop spreadsheet programs running a value as a formula. */
+    public static function csvSafe($value): string
+    {
+        $value = (string)$value;
+        return $value !== '' && !is_numeric($value) && strpbrk($value[0], "=+-@\t\r") !== false ? "'" . $value : $value;
+    }
+
+    // ---- holding area ------------------------------------------
+
+    /** Private folder under the store's logs folder, or ''. */
+    public static function storeDir(string $sub): string
+    {
+        $base = (defined('DIR_FS_LOGS') ? rtrim(DIR_FS_LOGS, '/') : DIR_FS_CATALOG . 'logs') . '/zenx_house_cleaning';
+        $dir = $base . '/' . $sub;
+        if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
+            return '';
+        }
+        if (!is_file($base . '/.htaccess')) {
+            @file_put_contents($base . '/.htaccess', "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+        }
+        return $dir;
+    }
+
+    private static function hold(string $task, string $kind, string $label, array $data, string $actor): int
+    {
+        global $db;
+        $ok = self::quietly("INSERT INTO " . DB_PREFIX . "zenx_hc_holding (task, kind, label, payload, held_at, actor) VALUES ('" . zen_db_input($task) . "', '" . $kind . "', '"
+            . zen_db_input(mb_substr($label, 0, 255)) . "', '" . base64_encode(serialize($data)) . "', now(), '" . zen_db_input(mb_substr($actor, 0, 64)) . "')");
+        return $ok ? (int)$db->insert_ID() : 0;
+    }
+
+    private static function discard(int $holdId): void
+    {
+        global $db;
+        $db->Execute("DELETE FROM " . DB_PREFIX . "zenx_hc_holding WHERE hold_id = " . $holdId);
+    }
+
+    private static function holdFile(string $task, array $item, string $actor): bool
+    {
+        $from = $item['key'];
+        $root = rtrim(DIR_FS_CATALOG, '/') . '/';
+        $dir = self::storeDir('files');
+        if ($dir === '' || !str_starts_with($from, $root) || str_contains($from, '/../') || !file_exists($from) || is_link($from)) {
+            return false;
+        }
+        $name = date('Ymd') . '-' . bin2hex(random_bytes(6));
+        $holdId = self::hold($task, 'file', $item['label'], ['from' => substr($from, strlen($root)), 'to' => $name], $actor);
+        if ($holdId === 0) {
+            return false;
+        }
+        if (!@rename($from, $dir . '/' . $name)) {
+            self::discard($holdId);
+            return false;
+        }
+        return true;
+    }
+
+    private static function held(int $holdId): ?array
+    {
+        $r = self::rows("SELECT * FROM " . DB_PREFIX . "zenx_hc_holding WHERE hold_id = " . $holdId);
+        $data = $r ? unserialize((string)base64_decode((string)$r[0]['payload']), ['allowed_classes' => false]) : false;
+        return is_array($data) ? $r[0] + ['data' => $data] : null;
+    }
+
+    private static function literal($value): string
+    {
+        return $value === null ? 'NULL' : "_binary X'" . bin2hex((string)$value) . "'";
+    }
+
+    /** Put a held item back. '' on success, otherwise the reason. */
+    public static function restore(int $holdId, string $actor): string
+    {
+        $held = self::held($holdId);
+        if ($held === null) {
+            return 'That item is no longer being held.';
+        }
+        if ($held['kind'] === 'file') {
+            $to = rtrim(DIR_FS_CATALOG, '/') . '/' . $held['data']['from'];
+            $from = self::storeDir('files') . '/' . basename($held['data']['to']);
+            if (file_exists($to)) {
+                return 'Something is already at ' . $held['data']['from'] . '.';
+            }
+            if (!is_dir(dirname($to))) {
+                @mkdir(dirname($to), 0755, true);
+            }
+            if (!file_exists($from) || !@rename($from, $to)) {
+                return 'The file could not be moved back. Check folder permissions.';
+            }
+        } else {
+            // Check everything first so a refusal changes nothing.
+            $first = true;
+            foreach ($held['data'] as $set) {
+                $primary = array_keys(array_filter(self::columns(DB_PREFIX . $set['table'])));
+                if ($set['rows'] && !self::tableExists(DB_PREFIX . $set['table'])) {
+                    return 'The table ' . $set['table'] . ' no longer exists.';
                 }
-                return $finished;
-            case 'RETURNS':
-                return "status IN ('completed','denied','closed','cancelled','canceled')"
-                    . " AND (refund_amount IS NULL OR refund_amount = 0)"
-                    . " AND (resolution IS NULL OR resolution NOT IN ('refund','store_credit','exchange'))"
-                    . " AND (exchange_order_id IS NULL OR exchange_order_id = 0)"
-                    . " AND COALESCE(completed_date, last_modified, date_added) < " . $cut;
-            case 'FRAUD':
-                return "status='cleared' AND COALESCE(reviewed_at, last_modified, date_added) < " . $cut;
-            case 'CART':
-                return "date_added < " . $cut;
-            case 'EXPIRY':
-                return "expiry_date IS NOT NULL AND expiry_date < CURDATE()"
-                    . " AND expiry_date < DATE_SUB(CURDATE(), INTERVAL " . max(0, $days) . " DAY)";
-            case 'SAMPLE':
-                return "status IN ('shipped','completed','cancelled','canceled','closed')"
-                    . " AND COALESCE(date_modified, date_added) < " . $cut;
-            case 'CHECKDRAFTS':
-                return "status IN ('draft','paused')"
-                    . " AND COALESCE(last_modified, date_added) < " . $cut;
+                foreach ($set['rows'] as $i => $row) {
+                    $match = array_map(static fn($c) => $c . ' = ' . self::literal($row[$c] ?? null), $primary);
+                    if ($match && self::rows("SELECT 1 AS x FROM " . DB_PREFIX . $set['table'] . " WHERE " . implode(' AND ', $match))) {
+                        if ($first) {
+                            return 'A record with the same number is already in ' . $set['table'] . '.';
+                        }
+                    }
+                }
+                $first = false;
+            }
+            foreach ($held['data'] as $n => $set) {
+                $cols = self::columns(DB_PREFIX . $set['table']);
+                foreach ($set['rows'] as $row) {
+                    $row = array_intersect_key($row, $cols);
+                    // The record itself must go in; IGNORE only for attached rows still there.
+                    if (!self::quietly(($n === 0 ? "INSERT" : "INSERT IGNORE") . " INTO " . DB_PREFIX . $set['table'] . " (`" . implode('`, `', array_keys($row)) . "`) VALUES (" . implode(', ', array_map([self::class, 'literal'], $row)) . ")")) {
+                        return 'The database would not take the record back into ' . $set['table'] . '. It is still being held.';
+                    }
+                }
+            }
         }
-        return null;
-    }
-
-    private static function logsDir(): string
-    {
-        if (defined('DIR_FS_LOGS') && is_dir((string)DIR_FS_LOGS)) {
-            return (string)DIR_FS_LOGS;
-        }
-        // CLI/cron bootstrap may not define DIR_FS_LOGS.
-        if (defined('DIR_FS_CATALOG') && is_dir(DIR_FS_CATALOG . 'logs')) {
-            return DIR_FS_CATALOG . 'logs/';
-        }
+        self::log($actor, $held['task'], 'restored', 1, $held['label']);
+        self::discard($holdId);
         return '';
     }
 
-    private static function logFilesOlderThan(int $days): array
+    /** Delete one held item for good. */
+    public static function forget(int $holdId): void
     {
-        $dir = self::logsDir();
-        if ($dir === '' || !is_dir($dir)) {
-            return [];
+        $held = self::held($holdId);
+        if ($held !== null && $held['kind'] === 'file') {
+            self::removePath(self::storeDir('files') . '/' . basename($held['data']['to']));
         }
-        $cutoff = time() - max(0, $days) * 86400;
-        $out = [];
-        foreach ((array)scandir($dir) as $name) {
-            if ($name === '.' || $name === '..' || substr($name, -4) !== '.log') {
-                continue;
-            }
-            $path = rtrim($dir, '/') . '/' . $name;
-            if (is_file($path) && (int)filemtime($path) < $cutoff) {
-                $out[] = $path;
-            }
-        }
-        sort($out);
-        return $out;
+        self::discard($holdId);
     }
 
-    private static function countWhere(string $table, string $where): int
+    private static function removePath(string $path): void
+    {
+        if (is_link($path) || is_file($path)) {
+            @unlink($path);
+        } elseif (is_dir($path)) {
+            foreach (array_diff(scandir($path) ?: [], ['.', '..']) as $name) {
+                self::removePath($path . '/' . $name);
+            }
+            @rmdir($path);
+        }
+    }
+
+    /** Drop held items past their keep time, and old history. */
+    public static function expire(string $actor): int
     {
         global $db;
-        try {
-            $r = $db->Execute("SELECT COUNT(*) AS c FROM " . $table . " WHERE " . $where);
-            return !$r->EOF ? (int)$r->fields['c'] : 0;
-        } catch (Throwable $e) {
-            return 0;
-        }
-    }
-
-    /** Read-only dry-run: per module installed/total/archive/purge counts. */
-    public static function dryRun(): array
-    {
-        $settings = self::settings();
-        $out = [];
-        foreach (self::modules() as $key => $def) {
-            $s = $settings['modules'][$key];
-            [$installed, $reason] = self::moduleStatus($key);
-            $row = ['installed' => $installed, 'reason' => $reason, 'total' => 0, 'archive' => 0, 'purge' => 0, 'already_archived' => 0];
-            if ($key === 'LOGS' && $installed) {
-                $row['total'] = count(self::logFilesOlderThan(0));
-                $row['archive'] = count(self::logFilesOlderThan($s['archive_days']));
-                $row['purge'] = count(self::logFilesOlderThan($s['purge_days']));
-            } elseif ($installed && $def['table'] !== null) {
-                $table = self::prefix() . $def['table'];
-                $row['total'] = self::countWhere($table, '1=1');
-                if ($key === 'DBCACHE') {
-                    $row['archive'] = self::countWhere($table, 'cache_entry_created < UNIX_TIMESTAMP() - ' . ($s['archive_days'] * 86400));
-                    $row['purge'] = self::countWhere($table, 'cache_entry_created < UNIX_TIMESTAMP() - ' . ($s['purge_days'] * 86400));
-                } else {
-                    $row['archive'] = self::countWhere($table, (string)self::eligibleWhere($key, 'archive', $s['archive_days']));
-                    $row['purge'] = self::countWhere($table, (string)self::eligibleWhere($key, 'purge', $s['purge_days']));
-                    if (self::tableExists(self::archivedTable())) {
-                        $row['already_archived'] = self::countWhere(self::archivedTable(), "module='" . zen_db_input($key) . "'");
-                    }
-                }
-            }
-            $out[$key] = $row;
-        }
-        return $out;
-    }
-
-    private static function eligibleIds(string $key, string $kind, int $days, int $limit): array
-    {
-        global $db;
-        $def = self::modules()[$key];
-        if ($def['table'] === null || $def['id'] === null || !self::moduleInstalled($key)) {
-            return [];
-        }
-        $ids = [];
-        try {
-            $r = $db->Execute("SELECT " . $def['id'] . " AS id FROM " . self::prefix() . $def['table']
-                . " WHERE " . self::eligibleWhere($key, $kind, $days)
-                . " ORDER BY " . $def['id'] . " ASC LIMIT " . max(1, $limit));
-            while (!$r->EOF) {
-                $ids[] = (int)$r->fields['id'];
-                $r->MoveNext();
-            }
-        } catch (Throwable $e) {
-        }
-        return $ids;
-    }
-
-    private static function exportDir(): string
-    {
-        $logs = self::logsDir();
-        $base = $logs !== '' ? rtrim($logs, '/') : sys_get_temp_dir();
-        return $base . '/zenx_house_cleaning';
-    }
-
-    /** Write rows about to be purged to a JSON export. Returns path or '' on failure. */
-    private static function exportBeforePurge(string $key, array $ids): string
-    {
-        global $db;
-        $def = self::modules()[$key];
-        $dir = self::exportDir();
-        if (!is_dir($dir) && !@mkdir($dir, 0755, true)) {
-            return '';
-        }
-        if (!file_exists($dir . '/index.html')) {
-            @file_put_contents($dir . '/index.html', '');
-        }
-        $rows = [];
-        if ($key === 'LOGS') {
-            $rows = array_map(static fn($p) => ['file' => basename($p), 'bytes' => (int)@filesize($p)], $ids);
-        } elseif ($key === 'DBCACHE') {
-            $rows = [['note' => 'db_cache is regenerable; entries older than the purge age were cleared.']];
-        } elseif ($def['table'] !== null && $def['id'] !== null && $ids !== [] && self::moduleInstalled($key)) {
-            try {
-                $r = $db->Execute("SELECT * FROM " . self::prefix() . $def['table']
-                    . " WHERE " . $def['id'] . " IN (" . implode(',', array_map('intval', $ids)) . ")");
-                while (!$r->EOF) {
-                    $row = $r->fields;
-                    unset($row['access_token']);
-                    $rows[] = $row;
-                    $r->MoveNext();
-                }
-            } catch (Throwable $e) {
-                return '';
-            }
-        }
-        $file = $dir . '/purge-' . strtolower($key) . '-' . date('Ymd-His') . '.json';
-        $json = json_encode(['module' => $key, 'exported_at' => date('c'), 'count' => count($rows), 'rows' => $rows], JSON_PRETTY_PRINT);
-        if ($json === false || @file_put_contents($file, $json) === false) {
-            return '';
-        }
-        return $file;
-    }
-
-    public static function audit(string $actor, string $module, string $action, int $count, string $exportFile, string $detail): void
-    {
-        global $db;
-        if (!isset($db) || !self::tableExists(self::auditTable())) {
-            return;
-        }
-        try {
-            $db->Execute("INSERT INTO " . self::auditTable() . " (run_at, actor, module, action, record_count, export_file, detail) VALUES (now(), '"
-                . zen_db_input(substr($actor, 0, 64)) . "', '" . zen_db_input($module) . "', '" . zen_db_input($action) . "', "
-                . $count . ", '" . zen_db_input(basename($exportFile)) . "', '" . zen_db_input(substr($detail, 0, 255)) . "')");
-        } catch (Throwable $e) {
-        }
-    }
-
-    public static function recentAudit(int $limit = 25): array
-    {
-        global $db;
-        $out = [];
-        if (!isset($db) || !self::tableExists(self::auditTable())) {
-            return $out;
-        }
-        try {
-            $r = $db->Execute("SELECT run_at, actor, module, action, record_count, export_file, detail FROM "
-                . self::auditTable() . " ORDER BY audit_id DESC LIMIT " . max(1, $limit));
-            while (!$r->EOF) {
-                $out[] = $r->fields;
-                $r->MoveNext();
-            }
-        } catch (Throwable $e) {
-        }
-        return $out;
-    }
-
-    private static function purgeModule(string $key, array $ids, int $purgeDays): int
-    {
-        global $db;
-        $prefix = self::prefix();
-        if ($key === 'LOGS') {
-            $deleted = 0;
-            foreach ($ids as $path) {
-                if (is_string($path) && substr($path, -4) === '.log' && @unlink($path)) {
-                    $deleted++;
-                }
-            }
-            return $deleted;
-        }
-        if ($key === 'DBCACHE') {
-            if (!self::moduleInstalled($key)) { return 0; }
-            if ($ids !== []) {
-                $names = implode(',', array_map(static fn($v) => "'" . zen_db_input((string)$v) . "'", $ids));
-                $before = self::countWhere($prefix . 'db_cache', "cache_entry_name IN (" . $names . ") AND cache_entry_created < UNIX_TIMESTAMP() - " . ($purgeDays * 86400));
-                $db->Execute("DELETE FROM " . $prefix . "db_cache WHERE cache_entry_name IN (" . $names . ") AND cache_entry_created < UNIX_TIMESTAMP() - " . ($purgeDays * 86400));
-                return $before;
-            }
-            $before = self::countWhere($prefix . 'db_cache', 'cache_entry_created < UNIX_TIMESTAMP() - ' . ($purgeDays * 86400));
-            $db->Execute("DELETE FROM " . $prefix . "db_cache WHERE cache_entry_created < UNIX_TIMESTAMP() - " . ($purgeDays * 86400));
-            return $before;
-        }
-        if ($ids === []) {
-            return 0;
-        }
-        $in = '(' . implode(',', array_map('intval', $ids)) . ')';
-        $children = [
-            'QUOTES' => [['zenx_quote_items', 'quote_id'], ['zenx_quote_history', 'quote_id'], ['zenx_quote_versions', 'quote_id'], ['zenx_quote_reminders', 'quote_id']],
-            'RETURNS' => [['zenx_rma_items', 'rma_id'], ['zenx_rma_history', 'rma_id']],
-            'SAMPLE' => [['zenx_sample_order_items', 'sample_order_id']],
-        ];
-        $def0 = self::modules()[$key];
-        if (!self::moduleInstalled($key)) { return 0; }
-        foreach (($children[$key] ?? $def0['children'] ?? []) as [$table, $col]) {
-            if (self::tableExists($prefix . $table) && self::columnExists($prefix . $table, $col)) {
-                $db->Execute("DELETE FROM " . $prefix . $table . " WHERE " . $col . " IN " . $in);
-            }
-        }
-        $def = self::modules()[$key];
-        // Re-check eligibility at delete time so a record that changed
-        // state since selection (e.g. a quote just converted) survives.
-        $db->Execute("DELETE FROM " . $prefix . $def['table'] . " WHERE " . $def['id'] . " IN " . $in
-            . " AND (" . self::eligibleWhere($key, 'purge', $purgeDays) . ")");
-        if (self::tableExists(self::archivedTable())) {
-            $db->Execute("DELETE FROM " . self::archivedTable() . " WHERE module='" . zen_db_input($key) . "' AND record_id IN " . $in);
-        }
-        return count($ids);
-    }
-
-    /** Display columns per module: reference/date/status/customer/amount/detail SQL expressions. */
-    private static function reviewColumns(string $key): array
-    {
-        $def = self::modules()[$key] ?? null;
-        if ($def !== null && !empty($def['provider'])) {
-            $r = $def['review'];
-            return [$r['reference'], $r['date'], $r['status'], $r['customer'], $r['amount'], $r['detail']];
-        }
-        switch ($key) {
-            case 'QUOTES': return ['quote_number', 'COALESCE(last_modified, date_added)', 'status', "CONCAT_WS(' ', customer_name, customer_email)", 'total', 'fulfillment'];
-            case 'RETURNS': return ['rma_number', 'COALESCE(completed_date, last_modified, date_added)', 'status', "CONCAT_WS(' ', customer_name, customer_email)", 'items_total', "CONCAT_WS(' ', resolution, CONCAT('order ', orders_id))"];
-            case 'FRAUD': return ["CONCAT('order ', orders_id)", 'COALESCE(reviewed_at, last_modified, date_added)', 'status', 'customers_email', 'order_total', "CONCAT_WS(' ', level, CONCAT('score ', score))"];
-            case 'CART': return ['history_id', 'date_added', 'status', 'email_address', "''", "CONCAT_WS(' ', step, detail)"];
-            case 'EXPIRY': return ["CONCAT('product ', products_id)", 'expiry_date', 'status', "''", 'batch_qty', "CONCAT_WS(' ', expiry_label, location)"];
-            case 'SAMPLE': return ['sample_order_id', 'COALESCE(date_modified, date_added)', 'status', "CONCAT_WS(' ', customer_name, customer_email)", 'total', 'fulfillment'];
-            case 'CHECKDRAFTS': return ['draft_number', 'COALESCE(last_modified, date_added)', 'status', "CONCAT_WS(' ', customer_name, payee_name)", 'amount', 'memo'];
-        }
-        return ["''", "''", "''", "''", "''", "''"];
-    }
-
-    private static function excludedKeys(string $key, string $kind): array
-    {
-        global $db; $out = [];
-        if (!isset($db) || !self::tableExists(self::excludedTable())) { return $out; }
-        try {
-            $r = $db->Execute("SELECT record_key FROM " . self::excludedTable() . " WHERE module='" . zen_db_input($key) . "' AND kind='" . zen_db_input($kind) . "'");
-            while (!$r->EOF) { $out[(string)$r->fields['record_key']] = true; $r->MoveNext(); }
-        } catch (Throwable $e) {}
-        return $out;
-    }
-
-    private static function reviewedKeys(string $key, string $kind): array
-    {
-        global $db; $out = [];
-        if (!isset($db) || !self::tableExists(self::reviewedTable())) { return $out; }
-        $valid = self::settings()['review_valid_days'];
-        try {
-            $r = $db->Execute("SELECT record_key FROM " . self::reviewedTable() . " WHERE module='" . zen_db_input($key) . "' AND kind='" . zen_db_input($kind)
-                . "' AND reviewed_at >= DATE_SUB(NOW(), INTERVAL " . $valid . " DAY)");
-            while (!$r->EOF) { $out[(string)$r->fields['record_key']] = true; $r->MoveNext(); }
-        } catch (Throwable $e) {}
-        return $out;
-    }
-
-    /**
-     * Exact records that would archive/purge today, paginated + searchable.
-     * Returns rows + total (matching search) + eligible total.
-     */
-    public static function reviewRecords(string $key, string $kind, string $search = '', int $page = 1, int $perPage = 25): array
-    {
-        global $db;
-        $kind = $kind === 'purge' ? 'purge' : 'archive';
-        $perPage = max(5, min(5000, $perPage));
-        $page = max(1, $page);
-        if (!isset(self::modules()[$key])) { return ['rows'=>[],'total'=>0,'eligible_total'=>0,'page'=>1,'pages'=>1,'per_page'=>$perPage,'days'=>0]; }
-        $settings = self::settings();
-        $days = $kind === 'purge' ? $settings['modules'][$key]['purge_days'] : $settings['modules'][$key]['archive_days'];
-        $excluded = self::excludedKeys($key, $kind);
-        $reviewed = self::reviewedKeys($key, $kind);
-        $rows = [];
-        if ($key === 'LOGS') {
-            foreach (self::logFilesOlderThan($days) as $path) {
-                $name = basename($path);
-                $rows[] = ['record_key' => $name, 'reference' => $name, 'date' => date('Y-m-d H:i:s', (int)filemtime($path)),
-                    'status' => 'log file', 'customer' => '', 'amount' => '', 'detail' => number_format((int)@filesize($path)) . ' bytes'];
-            }
-        } elseif ($key === 'DBCACHE') {
-            if (isset($db) && self::moduleInstalled('DBCACHE')) {
-                try {
-                    $r = $db->Execute("SELECT cache_entry_name, cache_entry_created FROM " . self::prefix() . "db_cache"
-                        . " WHERE cache_entry_created < UNIX_TIMESTAMP() - " . ($days * 86400) . " ORDER BY cache_entry_created ASC");
-                    while (!$r->EOF) {
-                        $rows[] = ['record_key' => (string)$r->fields['cache_entry_name'], 'reference' => (string)$r->fields['cache_entry_name'],
-                            'date' => date('Y-m-d H:i:s', (int)$r->fields['cache_entry_created']), 'status' => 'cache entry',
-                            'customer' => '', 'amount' => '', 'detail' => 'Regenerable query cache'];
-                        $r->MoveNext();
-                    }
-                } catch (Throwable $e) {}
-            }
-        } else {
-            $def = self::modules()[$key];
-            if (isset($db) && $def['table'] !== null && $def['id'] !== null && self::moduleInstalled($key)) {
-                [$ref, $date, $status, $customer, $amount, $detail] = self::reviewColumns($key);
-                try {
-                    $r = $db->Execute("SELECT " . $def['id'] . " AS rid, (" . $ref . ") AS reference, (" . $date . ") AS rdate,"
-                        . " (" . $status . ") AS status, (" . $customer . ") AS customer, (" . $amount . ") AS amount, (" . $detail . ") AS detail"
-                        . " FROM " . self::prefix() . $def['table'] . " WHERE " . self::eligibleWhere($key, $kind, $days)
-                        . " ORDER BY " . $def['id'] . " ASC");
-                    while (!$r->EOF) {
-                        $rows[] = ['record_key' => (string)(int)$r->fields['rid'], 'reference' => (string)($r->fields['reference'] ?? ''),
-                            'date' => (string)($r->fields['rdate'] ?? ''), 'status' => (string)($r->fields['status'] ?? ''),
-                            'customer' => trim((string)($r->fields['customer'] ?? '')), 'amount' => (string)($r->fields['amount'] ?? ''),
-                            'detail' => trim((string)($r->fields['detail'] ?? ''))];
-                        $r->MoveNext();
-                    }
-                } catch (Throwable $e) {}
-            }
-        }
-        $eligibleTotal = count($rows);
-        if ($search !== '') {
-            $needle = strtolower($search);
-            $rows = array_values(array_filter($rows, static function ($row) use ($needle) {
-                return strpos(strtolower(implode(' ', $row)), $needle) !== false;
-            }));
-        }
-        $total = count($rows);
-        foreach ($rows as &$row) {
-            $row['excluded'] = isset($excluded[$row['record_key']]);
-            $row['reviewed'] = isset($reviewed[$row['record_key']]);
-        }
-        unset($row);
-        $pages = max(1, (int)ceil($total / $perPage));
-        $page = min($page, $pages);
-        return ['rows' => array_slice($rows, ($page - 1) * $perPage, $perPage), 'total' => $total,
-            'eligible_total' => $eligibleTotal, 'page' => $page, 'pages' => $pages, 'per_page' => $perPage, 'days' => $days];
-    }
-
-    /** Include/exclude exact records from archive/purge. Excluded records are never touched. */
-    public static function setExcluded(string $key, string $kind, array $recordKeys, bool $excluded, string $actor): int
-    {
-        global $db;
-        if (!isset($db)) { return 0; }
-        self::ensureSchema();
-        $kind = $kind === 'purge' ? 'purge' : 'archive';
+        $days = self::num('ZENX_HC_HOLD_DAYS', 0, 3650);
         $n = 0;
-        foreach ($recordKeys as $rk) {
-            $rk = substr((string)$rk, 0, 255);
-            if ($rk === '') { continue; }
-            if ($excluded) {
-                $db->Execute("INSERT INTO " . self::excludedTable() . " (module, kind, record_key, excluded_at, actor) VALUES ('"
-                    . zen_db_input($key) . "', '" . zen_db_input($kind) . "', '" . zen_db_input($rk) . "', now(), '" . zen_db_input(substr($actor,0,64)) . "')"
-                    . " ON DUPLICATE KEY UPDATE excluded_at=now(), actor=VALUES(actor)");
-                // Excluding also cancels any earlier review confirmation for it.
-                $db->Execute("DELETE FROM " . self::reviewedTable() . " WHERE module='" . zen_db_input($key) . "' AND kind='" . zen_db_input($kind) . "' AND record_key='" . zen_db_input($rk) . "'");
-            } else {
-                $db->Execute("DELETE FROM " . self::excludedTable() . " WHERE module='" . zen_db_input($key) . "' AND kind='" . zen_db_input($kind) . "' AND record_key='" . zen_db_input($rk) . "'");
+        if ($days > 0) {
+            foreach (self::rows("SELECT hold_id FROM " . DB_PREFIX . "zenx_hc_holding WHERE held_at < DATE_SUB(now(), INTERVAL " . $days . " DAY) LIMIT 2000") as $r) {
+                self::forget((int)$r['hold_id']);
+                $n++;
             }
-            $n++;
         }
-        self::audit($actor, $key, $excluded ? 'exclude' : 'include', $n, '', ($excluded ? 'Excluded from ' : 'Included back into ') . $kind . ' after review.');
+        $db->Execute("DELETE FROM " . DB_PREFIX . "zenx_hc_log WHERE run_at < DATE_SUB(now(), INTERVAL " . self::num('ZENX_HC_LOG_DAYS', 30, 3650) . " DAY)");
+        if ($n > 0) {
+            self::log($actor, '', 'expired', $n, 'Held longer than ' . $days . ' days, deleted for good.');
+        }
         return $n;
     }
 
-    /** Mark exact purge records as reviewed/confirmed. Only these may purge. */
-    public static function confirmReviewed(string $key, array $recordKeys, string $actor): int
+    public static function runAutomatic(string $actor): array
     {
-        global $db;
-        if (!isset($db)) { return 0; }
-        self::ensureSchema();
-        $excluded = self::excludedKeys($key, 'purge');
-        $n = 0;
-        foreach ($recordKeys as $rk) {
-            $rk = substr((string)$rk, 0, 255);
-            if ($rk === '' || isset($excluded[$rk])) { continue; }
-            $db->Execute("INSERT INTO " . self::reviewedTable() . " (module, kind, record_key, reviewed_at, actor) VALUES ('"
-                . zen_db_input($key) . "', 'purge', '" . zen_db_input($rk) . "', now(), '" . zen_db_input(substr($actor,0,64)) . "')"
-                . " ON DUPLICATE KEY UPDATE reviewed_at=now(), actor=VALUES(actor)");
-            $n++;
+        $lines = [];
+        foreach (self::tasks() as $key => $task) {
+            if (self::isAuto($key)) {
+                $r = self::clean($key, $actor);
+                if ($r['done'] || $r['failed']) {
+                    $lines[] = $task['label'] . ': ' . $r['done'] . ' cleaned' . ($r['failed'] ? ', ' . $r['failed'] . ' left alone' : '');
+                }
+            }
         }
-        self::audit($actor, $key, 'review-confirm', $n, '', 'Purge list reviewed and confirmed; only these records may purge.');
-        return $n;
+        $n = self::expire($actor);
+        if ($n > 0) {
+            $lines[] = 'Restore area: ' . $n . ' old items deleted for good';
+        }
+        return $lines;
     }
 
-    /**
-     * Scheduled/manual runner. Does nothing unless the master switch
-     * is on; purging additionally needs each module's purge switch.
-     * Returns a per-module summary for display/logging.
-     */
-    public static function run(string $actor = 'cron'): array
+    // ---- health report -----------------------------------------
+
+    public static function tableSizes(int $limit = 15): array
     {
-        global $db;
-        $settings = self::settings();
-        $summary = ['master_enabled' => $settings['master_enabled'], 'modules' => []];
-        if (!$settings['master_enabled']) {
-            self::audit($actor, 'ALL', 'skipped', 0, '', 'Master switch off; nothing archived or purged.');
-            return $summary;
-        }
-        self::ensureSchema();
-        foreach (self::modules() as $key => $def) {
-            $s = $settings['modules'][$key];
-            $result = ['archived' => 0, 'purged' => 0, 'export_file' => '', 'note' => ''];
-            if (!self::moduleInstalled($key)) {
-                $result['note'] = self::moduleStatus($key)[1] . '.';
-                $summary['modules'][$key] = $result;
+        return self::rows("SELECT TABLE_NAME AS name, TABLE_ROWS AS records, (DATA_LENGTH + INDEX_LENGTH) AS bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY bytes DESC LIMIT " . $limit);
+    }
+
+    public static function folderSizes(): array
+    {
+        $out = [];
+        foreach (['images', 'logs', 'cache', 'zc_plugins', 'download', 'pub'] as $name) {
+            if (!is_dir(DIR_FS_CATALOG . $name)) {
                 continue;
             }
-            // Archive step (record modules only).
-            if ($def['id'] !== null) {
-                $exclA = self::excludedKeys($key, 'archive');
-                $ids = array_values(array_filter(self::eligibleIds($key, 'archive', $s['archive_days'], self::BATCH_LIMIT),
-                    static fn($id) => !isset($exclA[(string)$id])));
-                foreach ($ids as $id) {
-                    $db->Execute("INSERT IGNORE INTO " . self::archivedTable()
-                        . " (module, record_id, archived_at) VALUES ('" . zen_db_input($key) . "', " . $id . ", now())");
-                }
-                $result['archived'] = count($ids);
-                if ($ids !== []) {
-                    self::audit($actor, $key, 'archive', count($ids), '', 'Archived after ' . $s['archive_days'] . ' days.');
+            $bytes = 0;
+            $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(DIR_FS_CATALOG . $name, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::LEAVES_ONLY, RecursiveIteratorIterator::CATCH_GET_CHILD);
+            foreach ($it as $f) {
+                if ($f->isFile()) {
+                    $bytes += $f->getSize();
                 }
             }
-            // Purge step: only when this module's purge switch is on.
-            if ($s['purge_enabled']) {
-                if ($key === 'LOGS') {
-                    $targets = array_slice(self::logFilesOlderThan($s['purge_days']), 0, self::BATCH_LIMIT);
-                    $targetKeys = array_map(static fn($path) => basename((string)$path), $targets);
-                } elseif ($key === 'DBCACHE') {
-                    $targets = array_column(self::reviewRecords($key, 'purge', '', 1, self::BATCH_LIMIT)['rows'], 'record_key');
-                    $targetKeys = $targets;
-                } else {
-                    $targets = self::eligibleIds($key, 'purge', $s['purge_days'], self::BATCH_LIMIT);
-                    $targetKeys = array_map(static fn($id) => (string)$id, $targets);
-                }
-                // Review gate: excluded records never purge; with require-review
-                // on (default) only exact records confirmed on Review records purge.
-                $exclP = self::excludedKeys($key, 'purge');
-                $revP = self::reviewedKeys($key, 'purge');
-                $kept = []; $skippedUnreviewed = 0;
-                foreach ($targets as $i => $target) {
-                    $rk = $targetKeys[$i];
-                    if (isset($exclP[$rk])) { continue; }
-                    if (!empty($settings['require_review']) && !isset($revP[$rk])) { $skippedUnreviewed++; continue; }
-                    $kept[] = $target;
-                }
-                $targets = $kept;
-                if ($skippedUnreviewed > 0) {
-                    $result['note'] = $skippedUnreviewed . ' purge record(s) skipped: not reviewed/confirmed yet.';
-                    self::audit($actor, $key, 'purge-skipped-unreviewed', $skippedUnreviewed, '', 'Purge skipped: records not confirmed on Review records.');
-                }
-                $hasWork = $targets !== [];
-                if ($hasWork) {
-                    if ($s['export_before_purge']) {
-                        $result['export_file'] = self::exportBeforePurge($key, $targets);
-                        if ($result['export_file'] === '') {
-                            $result['note'] = 'Export failed; purge skipped.';
-                            self::audit($actor, $key, 'purge-skipped', 0, '', 'Export before purge failed; nothing deleted.');
-                            $summary['modules'][$key] = $result;
-                            continue;
-                        }
-                    }
-                    $result['purged'] = self::purgeModule($key, $targets, $s['purge_days']);
-                    if (self::tableExists(self::reviewedTable())) {
-                        $rkList = $key === 'LOGS' ? array_map(static fn($path) => basename((string)$path), $targets) : array_map(static fn($v) => (string)$v, $targets);
-                        if ($rkList !== []) {
-                            $db->Execute("DELETE FROM " . self::reviewedTable() . " WHERE module='" . zen_db_input($key) . "' AND kind='purge' AND record_key IN ("
-                                . implode(',', array_map(static fn($v) => "'" . zen_db_input($v) . "'", $rkList)) . ")");
-                        }
-                    }
-                    self::audit($actor, $key, 'purge', $result['purged'], $result['export_file'],
-                        'Purged after ' . $s['purge_days'] . ' days' . ($s['export_before_purge'] ? ' (export first).' : ' (export off).'));
-                }
-            }
-            $summary['modules'][$key] = $result;
+            $out[$name] = $bytes;
         }
-        return $summary;
+        arsort($out);
+        return $out;
+    }
+
+    public static function bytes($n): string
+    {
+        $n = (float)$n;
+        foreach (['B', 'KB', 'MB'] as $unit) {
+            if ($n < 1024) {
+                return ($unit === 'B' ? (int)$n : number_format($n, 1)) . ' ' . $unit;
+            }
+            $n /= 1024;
+        }
+        return number_format($n, 1) . ' GB';
     }
 }

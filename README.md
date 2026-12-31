@@ -1,64 +1,47 @@
-# zenX House Cleaning
+# zenX House Cleaning (Zen Cart 2.x plugin)
 
-Data retention for Zen Cart, split out of zenX Admin. Tools > zenX House Cleaning (Superuser only).
+Clears old records, leftovers and unused files from a store, with Restore.
 
-Install/upgrade through Modules > Plugin Manager. Installing deletes nothing; purge defaults OFF. Existing ZENX_RETENTION_* settings and audit/archive tables from zenX Admin v1.0.52-v1.0.54 carry over untouched.
+## Install
+1. Back up your database.
+2. Upload the `zc_plugins` folder to your store root.
+3. Admin > Modules > Plugin Manager > zenX House Cleaning > Install.
+4. Open Admin > Tools > zenX House Cleaning. Only Superusers have access until you grant it.
 
-Cron: `php zc_plugins/ZenxHouseCleaning/v1.0.0/cron/zenx_house_cleaning_cron.php` (dry run) or `--run`.
+## Using it
+* **Clean up**: press Review, tick items, then "Clean up ticked" or "Always keep".
+* **Restore**: removed items are kept 30 days (changeable).
+* **Automatic**: off for every task until you tick it. It runs only from the scheduled job, which you also switch on under Settings.
 
-## House Cleaning providers (for other module authors)
+Not restorable: expired sessions and database cache. The admin activity log is saved to a CSV file instead of the Restore area; download it from the Restore tab. Zen Cart's payment-card rules ask for 12 months of that history, so keep the files.
 
-House Cleaning works with only the modules a store has installed.
-A module that is absent, disabled, or whose table is missing
-columns House Cleaning needs is shown as not installed, its row is
-disabled, and it is never queried - no errors. That applies to the
-built-in rows and to registered providers alike.
+## Scheduled job
+The exact command is shown under Settings. Run it daily. Without `--run` it only counts.
 
-To plug your own module in, add ONE file to your plugin:
+## Cleaning other modules' data
+**No code:** add a rule under "My own rules" (table, date column, days, optional statuses and related table).
 
-`zc_plugins/<YourPlugin>/<version>/admin/includes/extra_datafiles/zenx_house_cleaning_provider.php`
-
-It is only read while your plugin is enabled in Plugin Manager
-(and it also works from the House Cleaning cron runner). Return:
+**For module authors:** add `admin/includes/extra_datafiles/zenx_house_cleaning_provider.php` to your plugin:
 
 ```php
 <?php
 return [
-    'key' => 'WIDGETS',              // A-Z 0-9 _, max 24 chars; settings become ZENX_RETENTION_WIDGETS_*
-    'label' => 'Widgets',
-    'table' => 'zenx_widgets',       // without DB prefix
-    'id' => 'widget_id',
-    'archive' => 365,                // default archive-after days
-    'purge' => 1095,                 // default purge-after days (purge switch still defaults OFF)
-    'note' => 'Finished widgets only. Widgets tied to an order are never purged.',
-    'statuses' => ['completed', 'cancelled'],   // eligible statuses
-    'status_column' => 'status',
-    'date_columns' => ['completed_date', 'date_added'], // COALESCE, age counts from here
-    'never_purge_where' => 'orders_id > 0',     // SQL fragment; matching rows never purge
-    'extra_where' => '',                          // optional extra eligibility SQL
-    'columns' => ['orders_id'],                   // every column your fragments/review use
-    'children' => [['zenx_widget_items', 'widget_id']], // deleted with the parent on purge
-    'review' => [                                 // Review records list fields (column or SQL expression)
-        'reference' => 'widget_number',
-        'date' => 'COALESCE(completed_date, date_added)',
-        'status' => 'status',
-        'customer' => "CONCAT_WS(' ', customer_name, customer_email)",
-        'amount' => 'total',
-        'detail' => 'memo',
-    ],
+    'key' => 'mytickets',              // unique, letters/numbers/_
+    'label' => 'My Module: closed tickets',
+    'table' => 'my_tickets',           // without the database prefix
+    'id' => 'ticket_id',
+    'days' => 365,
+    'date_columns' => ['date_closed', 'date_added'],
+    'statuses' => ['closed'],          // optional
+    'status_column' => 'status',       // optional
+    'label_column' => 'subject',       // optional
+    'note' => 'Open tickets are never removed.',
+    'children' => [['my_ticket_notes', 'ticket_id']],
 ];
 ```
+Return a list of these arrays for several tables. An observer can instead fill the array on `NOTIFY_ZENX_HOUSE_CLEANING_PROVIDERS`.
 
-That is all: your module gets a House Cleaning row with archive /
-purge days, purge switch (default off), export-before-purge,
-dry-run counts, Review records with exclude/confirm, audit entries
-and the cron runner - no House Cleaning code edits. Declare every
-column your SQL fragments touch in `columns` (plain review columns
-and date/status columns are added automatically); if any is missing
-on a store, your row is skipped instead of erroring. For criteria
-the declarative fields cannot express, return a
-`'where' => function (string $kind, int $days): string { ... }`
-callable returning the eligibility WHERE instead. An observer on
-`NOTIFY_ZENX_HOUSE_CLEANING_PROVIDERS` adding the same array to
-`$providers` also works in admin requests, but the file is
-preferred because cron reads it too.
+Zen Cart's own tables and money records are refused for rules and providers.
+
+## Uninstall
+Removes its menu, settings and tables. If items are still in the Restore area, that one table is left so nothing is lost. Held and exported files stay in `logs/zenx_house_cleaning`.
